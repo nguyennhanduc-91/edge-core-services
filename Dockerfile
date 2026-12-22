@@ -3,8 +3,8 @@ FROM ghcr.io/puppeteer/puppeteer:latest
 
 USER root
 
-# Cài đặt curl để hỗ trợ Coolify Healthcheck
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
+# Cài đặt curl để hỗ trợ Coolify Healthcheck và dumb-init làm PID 1 dọn zombie Chrome
+RUN apt-get update && apt-get install -y --no-install-recommends curl dumb-init \
     && rm -rf /var/lib/apt/lists/*
 
 # Ép hệ thống ưu tiên phân giải IPv4 để tránh lỗi net::ERR_CONNECTION_REFUSED với Cloudflare / IPv6
@@ -24,7 +24,9 @@ COPY . .
 RUN chown -R pptruser:pptruser /usr/src/app
 USER pptruser
 
+ENV NODE_OPTIONS="--max-old-space-size=512"
 EXPOSE 3000
 
-# Lệnh khởi chạy
-CMD ["npm", "start"]
+# Dùng dumb-init làm PID 1 để forward SIGTERM và dọn sạch zombie Chromium
+ENTRYPOINT ["/usr/bin/dumb-init", "--"]
+CMD ["node", "server.js"]
