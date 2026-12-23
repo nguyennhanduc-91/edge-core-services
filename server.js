@@ -45,6 +45,8 @@ const CONFIG = {
     SCREENSHOT_BODY_LIMIT: process.env.SCREENSHOT_BODY_LIMIT || '1mb',
     HUB_HOSTNAME: process.env.HUB_HOSTNAME || 'hub.thanhnguyen.group',
     HUB_FALLBACK_IP: process.env.HUB_FALLBACK_IP || '104.21.8.192',
+    DB_HOSTNAME: process.env.DB_HOSTNAME || 'db.thanhnguyen.group',
+    DB_DIRECT_IP: process.env.DB_DIRECT_IP || '82.22.63.33',
     CHROME_USE_ZYGOTE: String(process.env.CHROME_USE_ZYGOTE || '').toLowerCase() === 'true',
 };
 
@@ -126,9 +128,18 @@ function validateScreenshotUrl(rawUrl) {
     return { valid: true, url: parsed.toString() };
 }
 
-function composeHostResolverRules(hubIp, customRules = '', hubHostname = CONFIG.HUB_HOSTNAME) {
+function composeHostResolverRules(
+    hubIp,
+    customRules = '',
+    hubHostname = CONFIG.HUB_HOSTNAME,
+    dbHostname = CONFIG.DB_HOSTNAME,
+    dbDirectIp = CONFIG.DB_DIRECT_IP
+) {
     const trimmedCustom = String(customRules || '').trim();
     const parts = [];
+    if (dbHostname && dbDirectIp && (!trimmedCustom || !trimmedCustom.includes(dbHostname))) {
+        parts.push(`MAP ${dbHostname} ${dbDirectIp}`);
+    }
     if (!trimmedCustom || !trimmedCustom.includes(hubHostname)) {
         parts.push(`MAP ${hubHostname} ${hubIp}`);
         parts.push(`MAP *.thanhnguyen.group ${hubIp}`);

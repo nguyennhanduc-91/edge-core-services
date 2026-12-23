@@ -50,17 +50,22 @@ test('validateScreenshotUrl allows http/https and rejects file/javascript scheme
     assert.equal(validateScreenshotUrl('').valid, false);
 });
 
-test('composeHostResolverRules produces a single flag without duplicate rules', () => {
+test('composeHostResolverRules produces a single flag with direct db IP before wildcard rule', () => {
     const def = composeHostResolverRules('104.21.8.192', '');
-    assert.equal(def, '--host-resolver-rules=MAP hub.thanhnguyen.group 104.21.8.192, MAP *.thanhnguyen.group 104.21.8.192');
+    assert.equal(def, '--host-resolver-rules=MAP db.thanhnguyen.group 82.22.63.33, MAP hub.thanhnguyen.group 104.21.8.192, MAP *.thanhnguyen.group 104.21.8.192');
+    assert.ok(def.indexOf('MAP db.thanhnguyen.group 82.22.63.33') < def.indexOf('MAP *.thanhnguyen.group 104.21.8.192'));
 
     const merged = composeHostResolverRules('104.21.8.192', 'MAP api.example.com 1.2.3.4');
     assert.equal(merged.match(/--host-resolver-rules=/g).length, 1);
+    assert.ok(merged.includes('MAP db.thanhnguyen.group 82.22.63.33'));
     assert.ok(merged.includes('MAP hub.thanhnguyen.group 104.21.8.192'));
     assert.ok(merged.includes('MAP api.example.com 1.2.3.4'));
 
     const customHub = composeHostResolverRules('104.21.8.192', 'MAP hub.thanhnguyen.group 10.0.0.2');
-    assert.equal(customHub, '--host-resolver-rules=MAP hub.thanhnguyen.group 10.0.0.2');
+    assert.equal(customHub, '--host-resolver-rules=MAP db.thanhnguyen.group 82.22.63.33, MAP hub.thanhnguyen.group 10.0.0.2');
+
+    const customDb = composeHostResolverRules('104.21.8.192', 'MAP db.thanhnguyen.group 10.0.0.3, MAP hub.thanhnguyen.group 10.0.0.2');
+    assert.equal(customDb, '--host-resolver-rules=MAP db.thanhnguyen.group 10.0.0.3, MAP hub.thanhnguyen.group 10.0.0.2');
 });
 
 test('ManagedRenderQueue enforces maxConcurrency, FIFO order, 429 overflow, and abort eviction', async () => {
