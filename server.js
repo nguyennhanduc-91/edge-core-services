@@ -1,4 +1,5 @@
 const fs = require('fs');
+const crypto = require('crypto');
 const dns = require('dns');
 const { Resolver } = require('dns').promises;
 
@@ -25,17 +26,23 @@ const ALLOWED_WAIT_UNTIL = new Set(['load', 'domcontentloaded', 'networkidle0', 
 
 const CONFIG = {
     PORT: clampInt(process.env.PORT, 3000, 1, 65535),
-    MAX_CONCURRENCY: clampInt(process.env.MAX_CONCURRENCY, 3, 1, 8),
-    MAX_QUEUE_SIZE: clampInt(process.env.MAX_QUEUE_SIZE, 25, 1, 100),
+    MAX_CONCURRENCY: clampInt(process.env.MAX_CONCURRENCY, 4, 1, 8),
+    MAX_QUEUE_SIZE: clampInt(process.env.MAX_QUEUE_SIZE, 45, 1, 150),
     MAX_QUEUE_WAIT_MS: clampInt(process.env.MAX_QUEUE_WAIT_MS, 55000, 5000, 180000),
     MAX_TASKS_PER_BROWSER: clampInt(process.env.MAX_TASKS_PER_BROWSER, 150, 10, 5000),
-    MAX_CHROME_RSS_MB: clampInt(process.env.MAX_CHROME_RSS_MB, 1200, 300, 8192),
-    MAX_TOTAL_RSS_MB: clampInt(process.env.MAX_TOTAL_RSS_MB, 1600, 400, 10240),
+    MAX_CHROME_RSS_MB: clampInt(process.env.MAX_CHROME_RSS_MB, 1400, 300, 8192),
+    MAX_TOTAL_RSS_MB: clampInt(process.env.MAX_TOTAL_RSS_MB, 1850, 400, 10240),
     WATCHDOG_INTERVAL_MS: clampInt(process.env.WATCHDOG_INTERVAL_MS, 30000, 5000, 300000),
     TASK_TIMEOUT_MS: clampInt(process.env.TASK_TIMEOUT_MS, 45000, 10000, 120000),
     CONVERT_NAV_TIMEOUT_MS: clampInt(process.env.CONVERT_NAV_TIMEOUT_MS, 15000, 3000, 45000),
     SCREENSHOT_NAV_TIMEOUT_MS: clampInt(process.env.SCREENSHOT_NAV_TIMEOUT_MS, 25000, 5000, 45000),
     FONT_READY_TIMEOUT_MS: clampInt(process.env.FONT_READY_TIMEOUT_MS, 1500, 200, 5000),
+    IMG_READY_TIMEOUT_MS: clampInt(process.env.IMG_READY_TIMEOUT_MS, 3000, 500, 10000),
+    WAIT_SELECTOR_TIMEOUT_MS: clampInt(process.env.WAIT_SELECTOR_TIMEOUT_MS, 10000, 1000, 25000),
+    STATIC_CACHE_MAX_BYTES: clampInt(process.env.STATIC_CACHE_MAX_BYTES, 48 * 1024 * 1024, 4 * 1024 * 1024, 128 * 1024 * 1024),
+    STATIC_CACHE_MAX_ENTRIES: clampInt(process.env.STATIC_CACHE_MAX_ENTRIES, 200, 20, 1000),
+    STATIC_CACHE_TTL_MS: clampInt(process.env.STATIC_CACHE_TTL_MS, 24 * 60 * 60 * 1000, 60000, 7 * 24 * 60 * 60 * 1000),
+    RENDER_API_KEY: String(process.env.RENDER_API_KEY || '').trim(),
     DEFAULT_LARGE_SCALE: clampFloat(process.env.DEFAULT_LARGE_SCALE, 1.5, 1, 2),
     DEFAULT_SMALL_SCALE: clampFloat(process.env.DEFAULT_SMALL_SCALE, 2, 1, 2),
     LARGE_VIEWPORT_AREA: clampInt(process.env.LARGE_VIEWPORT_AREA, 1500000, 100000, 20000000),
@@ -80,7 +87,7 @@ function timeoutExecute(ms, promise, label = 'operation') {
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function resolveRenderParams(body = {}, cfg = CONFIG) {
+function resolveRenderParams(body = {}, cfg = CONFIG, defaultWaitUntil = 'networkidle2') {
     const width = clampInt(body.width, 1080, 200, 2560);
     const height = clampInt(body.height, 1920, 200, 4096);
     const area = width * height;
@@ -103,13 +110,201 @@ function resolveRenderParams(body = {}, cfg = CONFIG) {
     }
 
     const rawWaitUntil = String(body.wait_until || '').trim().toLowerCase();
-    const waitUntil = ALLOWED_WAIT_UNTIL.has(rawWaitUntil) ? rawWaitUntil : 'networkidle2';
+    const waitUntil = ALLOWED_WAIT_UNTIL.has(rawWaitUntil) ? rawWaitUntil : defaultWaitUntil;
 
     const waitSelector = typeof body.wait_selector === 'string' && body.wait_selector.trim().length > 0
         ? body.wait_selector.trim().slice(0, 200)
         : null;
 
     return { width, height, scale, quality, waitSeconds, waitUntil, waitSelector };
+}
+
+// ============================================================================
+// Optional API Key Auth & Shared In-Memory Static CDN Cache
+// ============================================================================
+
+const CHROME_FETCH_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+const CACHEABLE_CDN_HOSTS = new Set([
+    'fonts.googleapis.com',
+    'fonts.gstatic.com',
+    'cdnjs.cloudflare.com',
+    'cdn.tailwindcss.com',
+]);
+
+function timingSafeEqualStr(a, b) {
+    const ab = Buffer.from(String(a || ''), 'utf8');
+    const bb = Buffer.from(String(b || ''), 'utf8');
+    if (ab.length !== bb.length || ab.length === 0) return false;
+    return crypto.timingSafeEqual(ab, bb);
+}
+
+function verifyRenderApiKey(headers = {}, expectedKey = CONFIG.RENDER_API_KEY) {
+    const cleanExpected = String(expectedKey || '').trim();
+    if (!cleanExpected) return true;
+    const rawKeyHdr = String(headers['x-api-key'] || headers['X-API-Key'] || '').trim();
+    if (rawKeyHdr && timingSafeEqualStr(rawKeyHdr, cleanExpected)) return true;
+    const rawAuth = String(headers.authorization || headers.Authorization || '').trim();
+    if (rawAuth.toLowerCase().startsWith('bearer ')) {
+        const token = rawAuth.slice(7).trim();
+        if (token && timingSafeEqualStr(token, cleanExpected)) return true;
+    }
+    return false;
+}
+
+function isCacheableStaticAssetUrl(rawUrl, hubHostname = CONFIG.HUB_HOSTNAME) {
+    if (typeof rawUrl !== 'string' || !rawUrl) return false;
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        return false;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (CACHEABLE_CDN_HOSTS.has(host)) return true;
+    if (host === String(hubHostname || '').toLowerCase() && parsed.pathname === '/brand-logo.png') {
+        return true;
+    }
+    return false;
+}
+
+class StaticAssetCache {
+    constructor({
+        maxBytes = CONFIG.STATIC_CACHE_MAX_BYTES,
+        maxEntries = CONFIG.STATIC_CACHE_MAX_ENTRIES,
+        ttlMs = CONFIG.STATIC_CACHE_TTL_MS,
+        fetchImpl = null,
+    } = {}) {
+        this.maxBytes = maxBytes;
+        this.maxEntries = maxEntries;
+        this.ttlMs = ttlMs;
+        this.fetchImpl = fetchImpl;
+        this.entries = new Map();
+        this.inFlight = new Map();
+        this.totalBytes = 0;
+        this.stats = { hits: 0, misses: 0, errors: 0, evictions: 0 };
+    }
+
+    get(url) {
+        const entry = this.entries.get(url);
+        if (!entry) return null;
+        if (Date.now() - entry.cachedAt > this.ttlMs) {
+            this.entries.delete(url);
+            this.totalBytes = Math.max(0, this.totalBytes - entry.size);
+            return null;
+        }
+        // Refresh LRU order
+        this.entries.delete(url);
+        this.entries.set(url, entry);
+        this.stats.hits++;
+        return entry;
+    }
+
+    set(url, { status = 200, contentType = 'application/octet-stream', body }) {
+        const buf = Buffer.isBuffer(body) ? body : Buffer.from(body || '');
+        if (buf.length === 0 || buf.length > Math.floor(this.maxBytes * 0.4)) return null;
+        if (this.entries.has(url)) {
+            const prev = this.entries.get(url);
+            this.totalBytes = Math.max(0, this.totalBytes - prev.size);
+            this.entries.delete(url);
+        }
+        while (
+            (this.totalBytes + buf.length > this.maxBytes || this.entries.size >= this.maxEntries)
+            && this.entries.size > 0
+        ) {
+            const oldestKey = this.entries.keys().next().value;
+            const oldest = this.entries.get(oldestKey);
+            this.entries.delete(oldestKey);
+            this.totalBytes = Math.max(0, this.totalBytes - (oldest?.size || 0));
+            this.stats.evictions++;
+        }
+        const record = {
+            status,
+            contentType,
+            body: buf,
+            size: buf.length,
+            cachedAt: Date.now(),
+        };
+        this.entries.set(url, record);
+        this.totalBytes += buf.length;
+        return record;
+    }
+
+    async fetchOrGet(url) {
+        const cached = this.get(url);
+        if (cached) return cached;
+        if (this.inFlight.has(url)) {
+            return this.inFlight.get(url);
+        }
+        this.stats.misses++;
+        const fn = this.fetchImpl || globalThis.fetch;
+        const promise = (async () => {
+            try {
+                const res = await fn(url, {
+                    method: 'GET',
+                    headers: { 'User-Agent': CHROME_FETCH_UA },
+                    signal: AbortSignal.timeout(8000),
+                });
+                if (!res || !res.ok) {
+                    this.stats.errors++;
+                    return null;
+                }
+                const arr = await res.arrayBuffer();
+                const contentType = res.headers?.get?.('content-type') || 'application/octet-stream';
+                const record = {
+                    status: res.status,
+                    contentType,
+                    body: Buffer.from(arr),
+                };
+                this.set(url, record);
+                return record;
+            } catch {
+                this.stats.errors++;
+                return null;
+            } finally {
+                this.inFlight.delete(url);
+            }
+        })();
+        this.inFlight.set(url, promise);
+        return promise;
+    }
+
+    getStats() {
+        return {
+            entries: this.entries.size,
+            sizeMB: Number((this.totalBytes / (1024 * 1024)).toFixed(2)),
+            maxMB: Math.round(this.maxBytes / (1024 * 1024)),
+            ...this.stats,
+        };
+    }
+}
+
+const staticAssetCache = new StaticAssetCache();
+
+async function attachStaticAssetInterception(page, cache = staticAssetCache) {
+    await page.setRequestInterception(true);
+    page.on('request', async (req) => {
+        try {
+            if (req.method() === 'GET' && isCacheableStaticAssetUrl(req.url())) {
+                const asset = await cache.fetchOrGet(req.url());
+                if (asset) {
+                    await req.respond({
+                        status: asset.status,
+                        contentType: asset.contentType,
+                        headers: {
+                            'Access-Control-Allow-Origin': '*',
+                            'Cache-Control': 'public, max-age=86400',
+                        },
+                        body: asset.body,
+                    });
+                    return;
+                }
+            }
+            await req.continue();
+        } catch {
+            try { await req.continue(); } catch {}
+        }
+    });
 }
 
 function validateScreenshotUrl(rawUrl) {
@@ -391,8 +586,8 @@ function buildChromeArgs(hubIp) {
         '--metrics-recording-only',
         '--mute-audio',
         '--no-first-run',
-        '--disk-cache-size=1',
-        '--media-cache-size=1',
+        '--disk-cache-size=67108864',
+        '--media-cache-size=16777216',
         '--js-flags=--max-old-space-size=512',
         composeHostResolverRules(hubIp, process.env.HOST_RESOLVER_RULES, CONFIG.HUB_HOSTNAME),
     ];
@@ -621,6 +816,16 @@ let isShuttingDown = false;
 let admittedCount = 0;
 let watchdogTimer = null;
 
+function apiKeyGuard(req, res, next) {
+    if (!verifyRenderApiKey(req.headers, CONFIG.RENDER_API_KEY)) {
+        return res.status(401).json({
+            error: 'Unauthorized',
+            message: 'Thiếu hoặc sai RENDER_API_KEY.',
+        });
+    }
+    return next();
+}
+
 function admissionGuard(req, res, next) {
     if (!cluster || isShuttingDown) {
         res.set('Retry-After', '3');
@@ -672,8 +877,8 @@ function attachAbortController(res) {
 function createApp(express) {
     const app = express();
 
-    // Healthcheck (backward-compatible + enriched telemetry)
-    app.get('/', (req, res) => {
+    // Healthcheck (backward-compatible + enriched telemetry, available on / and /health)
+    const healthHandler = (req, res) => {
     const nodeMem = process.memoryUsage();
     const nodeRssMB = Math.round(nodeMem.rss / 1024 / 1024);
     const heapUsedMB = Math.round(nodeMem.heapUsed / 1024 / 1024);
@@ -684,6 +889,7 @@ function createApp(express) {
         status: isShuttingDown ? 'SHUTTING_DOWN' : (cluster ? 'OK' : 'STARTING'),
         service: 'puppeteer-cluster-api',
         uptime: process.uptime(),
+        authEnabled: Boolean(CONFIG.RENDER_API_KEY),
         concurrency: {
             mode: 'SAFE_RECYCLING_CONTEXT',
             max: CONFIG.MAX_CONCURRENCY,
@@ -698,6 +904,7 @@ function createApp(express) {
             tasksSinceRecycle: recycleState.tasksSinceRecycle,
             maxTasksBeforeRecycle: CONFIG.MAX_TASKS_PER_BROWSER,
         },
+        staticCache: staticAssetCache.getStats(),
         memoryMB: {
             nodeRss: nodeRssMB,
             heapUsed: heapUsedMB,
@@ -707,7 +914,9 @@ function createApp(express) {
         browserPid: recycleState.browserPid,
         dns: { ...dnsState },
     });
-});
+    };
+    app.get('/', healthHandler);
+    app.get('/health', healthHandler);
 
 app.get('/api/screenshot', (req, res) => {
     res.status(405).json({
@@ -726,6 +935,7 @@ app.get('/api/convert', (req, res) => {
 // API: Render HTML Base64 -> JPEG Base64
 app.post(
     '/api/convert',
+    apiKeyGuard,
     admissionGuard,
     express.json({ limit: CONFIG.CONVERT_BODY_LIMIT }),
     async (req, res) => {
@@ -736,7 +946,7 @@ app.post(
                 return res.status(400).json({ error: 'Thiếu html_base64' });
             }
 
-            const params = resolveRenderParams(payload);
+            const params = resolveRenderParams(payload, CONFIG, 'load');
             const taskData = {
                 html_base64: payload.html_base64,
                 ...params,
@@ -751,6 +961,7 @@ app.post(
                     let htmlContent = Buffer.from(data.html_base64, 'base64').toString('utf-8');
                     data.html_base64 = null;
 
+                    await attachStaticAssetInterception(page);
                     await page.setViewport({
                         width: data.width,
                         height: data.height,
@@ -776,9 +987,22 @@ app.post(
 
                     if (signal?.aborted) return null;
 
-                    await Promise.race([
-                        page.evaluate(() => (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve())).catch(() => {}),
-                        abortableSleep(CONFIG.FONT_READY_TIMEOUT_MS, signal),
+                    await Promise.all([
+                        Promise.race([
+                            page.evaluate(() => (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve())).catch(() => {}),
+                            abortableSleep(CONFIG.FONT_READY_TIMEOUT_MS, signal),
+                        ]),
+                        Promise.race([
+                            page.evaluate(() => Promise.all(
+                                Array.from(document.images || [])
+                                    .filter((img) => !img.complete)
+                                    .map((img) => new Promise((r) => {
+                                        img.addEventListener('load', r, { once: true });
+                                        img.addEventListener('error', r, { once: true });
+                                    }))
+                            )).catch(() => {}),
+                            abortableSleep(CONFIG.IMG_READY_TIMEOUT_MS, signal),
+                        ]),
                     ]);
 
                     if (signal?.aborted) return null;
@@ -808,6 +1032,7 @@ app.post(
 // API: Chụp ảnh từ URL -> JPEG Base64
 app.post(
     '/api/screenshot',
+    apiKeyGuard,
     admissionGuard,
     express.json({ limit: CONFIG.SCREENSHOT_BODY_LIMIT }),
     async (req, res) => {
@@ -819,7 +1044,7 @@ app.post(
                 return res.status(400).json({ error: check.error });
             }
 
-            const params = resolveRenderParams(payload);
+            const params = resolveRenderParams(payload, CONFIG, 'networkidle2');
             const taskData = {
                 url: check.url,
                 ...params,
@@ -831,7 +1056,8 @@ app.post(
                 (signal) => cluster.execute(taskData, async ({ page, data }) => {
                     if (signal?.aborted) return null;
 
-                    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36');
+                    await attachStaticAssetInterception(page);
+                    await page.setUserAgent(CHROME_FETCH_UA);
                     await page.setViewport({
                         width: data.width,
                         height: data.height,
@@ -848,7 +1074,7 @@ app.post(
                     if (signal?.aborted) return null;
 
                     if (data.waitSelector) {
-                        await page.waitForSelector(data.waitSelector, { timeout: 5000 }).catch(() => {});
+                        await page.waitForSelector(data.waitSelector, { timeout: CONFIG.WAIT_SELECTOR_TIMEOUT_MS }).catch(() => {});
                     }
 
                     if (data.waitSeconds > 0) {
@@ -996,6 +1222,9 @@ module.exports = {
     resolveRenderParams,
     validateScreenshotUrl,
     composeHostResolverRules,
+    isCacheableStaticAssetUrl,
+    StaticAssetCache,
+    verifyRenderApiKey,
     ManagedRenderQueue,
     SafeRecyclingContextConcurrency,
     buildChromeArgs,

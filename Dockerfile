@@ -3,9 +3,17 @@ FROM ghcr.io/puppeteer/puppeteer:latest
 
 USER root
 
-# Cài đặt curl để hỗ trợ Coolify Healthcheck và dumb-init làm PID 1 dọn zombie Chrome
-RUN apt-get update && apt-get install -y --no-install-recommends curl dumb-init \
+# Cài đặt curl (Coolify Healthcheck), dumb-init (dọn zombie Chrome), fontconfig & Noto Color Emoji
+RUN apt-get update && apt-get install -y --no-install-recommends curl dumb-init fontconfig fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
+
+# Cài sẵn font tiếng Việt Be Vietnam Pro (400-900) để render sắc nét ngay cả khi offline/CDN chậm
+RUN mkdir -p /usr/share/fonts/truetype/be-vietnam-pro && \
+    for w in Regular Medium SemiBold Bold ExtraBold Black Italic BoldItalic; do \
+      curl -fsSL --max-time 15 "https://raw.githubusercontent.com/google/fonts/main/ofl/bevietnampro/BeVietnamPro-${w}.ttf" \
+        -o "/usr/share/fonts/truetype/be-vietnam-pro/BeVietnamPro-${w}.ttf" || true; \
+    done && \
+    fc-cache -f || true
 
 # Ép hệ thống ưu tiên phân giải IPv4 để tránh lỗi net::ERR_CONNECTION_REFUSED với Cloudflare / IPv6
 RUN echo "precedence ::ffff:0:0/96 100" >> /etc/gai.conf
